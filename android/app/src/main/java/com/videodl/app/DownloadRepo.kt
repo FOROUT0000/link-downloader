@@ -79,10 +79,23 @@ class DownloadTask(val id: Long, item: VideoItem, optIndex: Int, val burn: Boole
     // 以下队列操作只在主线程做。等位置、正在下和清理文件共用一个执行者。
     private var scheduled = false
 
-    internal fun schedule(): Boolean {
+    internal fun schedule(startService: () -> Unit = {}): Boolean {
         if (scheduled || status != TaskStatus.QUEUED) return false
         scheduled = true
-        return true
+        var started = false
+        try {
+            startService()
+            started = true
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            status = TaskStatus.FAILED
+            error = e.message ?: e.javaClass.simpleName
+            return false
+        } finally {
+            if (!started) scheduled = false
+        }
     }
 
     internal fun claim(blocked: Boolean, cb: DownloadCallback): Boolean {
@@ -178,9 +191,13 @@ object DownloadRepo {
     }
 
     fun retry(task: DownloadTask) {
+        retry(task, { DownloadService.start(app) }, { runDownloadTask(it) })
+    }
+
+    internal fun retry(task: DownloadTask, startService: () -> Unit, launchTask: (DownloadTask) -> Unit) {
         if (task !in tasks || task.status !in setOf(TaskStatus.FAILED, TaskStatus.CANCELLED)) return
         task.status = TaskStatus.QUEUED; task.error = ""; task.note = ""; task.stage = ""; task.progress = 0f; task.done = 0; task.speed = 0
-        start(task)
+        start(task, startService, launchTask)
     }
 
     fun cancel(task: DownloadTask) {
@@ -230,9 +247,13 @@ object DownloadRepo {
 
     private fun workDir(task: DownloadTask) = File(app.cacheDir, "dl/${task.id}")
 
-    private fun start(task: DownloadTask) {
-        if (!task.schedule()) return
-        DownloadService.start(app)
+    internal fun start(task: DownloadTask, startService: () -> Unit = { DownloadService.start(app) },
+                       launchTask: (DownloadTask) -> Unit = { runDownloadTask(it) }) {
+        if (!task.schedule(startService)) return
+        launchTask(task)
+    }
+
+    private fun runDownloadTask(task: DownloadTask) {
         scope.launch {
             slots.withPermit {
                 // 排到位置时再在主线程确认一次。每次执行都有独立的回调，也用它识别过期的进度消息。

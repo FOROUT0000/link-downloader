@@ -92,13 +92,14 @@ gradle.taskGraph.whenReady {
 }
 
 // 网盘下载引擎（Go，源码在项目根目录的 pan/，和电脑版同一份）：用 NDK 编译成安卓可执行文件。
-// 文件名必须是 lib*.so，安装时才会放进 App 可以执行的目录。需要 Go 1.26+ 和 Android NDK。
+// 文件名必须是 lib*.so，安装时才会放进 App 可以执行的目录。需要 Go 1.27+ 和 Android NDK。
 val buildPanEngine = tasks.register<Exec>("buildPanEngine") {
     val panDir = rootProject.file("../pan")
     val out = layout.buildDirectory.file("panlib/arm64-v8a/libpanengine.so")
     inputs.dir(panDir.resolve("internal"))
     inputs.dir(panDir.resolve("cmd/pan-engine"))
     inputs.file(panDir.resolve("go.mod"))
+    inputs.file(panDir.resolve("go.sum"))
     outputs.file(out)
     val sdkDir = Properties().apply {
         rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }

@@ -177,6 +177,56 @@ class QueueOrderTest {
         assertTrue(t.heldByNet)
         assertEquals(null, t.callback)
     }
+
+    @Test fun serviceStartFailureRollsBackAndRetriesOnce() {
+        val t = task()
+        DownloadRepo.tasks.add(t)
+        try {
+            var starts = 0
+            var workers = 0
+            DownloadRepo.start(t, startService = {
+                starts++
+                throw IllegalStateException("foreground denied")
+            }, launchTask = { workers++ })
+            assertEquals(TaskStatus.FAILED, t.status)
+            assertEquals("foreground denied", t.error)
+            assertEquals(1, starts)
+            assertEquals(0, workers)
+            assertFalse(t.claim(false, callback()))
+            DownloadRepo.retry(t, startService = { starts++ }, launchTask = { workers++ })
+            assertEquals(TaskStatus.QUEUED, t.status)
+            assertEquals("", t.error)
+            assertEquals(2, starts)
+            assertEquals(1, workers)
+            DownloadRepo.start(t, startService = { starts++ }, launchTask = { workers++ })
+            DownloadRepo.retry(t, startService = { starts++ }, launchTask = { workers++ })
+            assertEquals(2, starts)
+            assertEquals(1, workers)
+            assertTrue(t.claim(false, callback()))
+            assertEquals(TaskStatus.RUNNING, t.status)
+        } finally {
+            DownloadRepo.tasks.remove(t)
+        }
+    }
+
+    @Test fun serviceStartFailureDoesNotCatchCancellationOrError() {
+        val cancelled = task()
+        val cancellation = runCatching {
+            cancelled.schedule { throw java.util.concurrent.CancellationException("stop") }
+        }.exceptionOrNull()
+        assertTrue(cancellation is java.util.concurrent.CancellationException)
+        assertEquals(TaskStatus.QUEUED, cancelled.status)
+        assertEquals("", cancelled.error)
+        assertTrue(cancelled.schedule {})
+        val failed = task()
+        val error = runCatching {
+            failed.schedule { throw AssertionError("fatal") }
+        }.exceptionOrNull()
+        assertTrue(error is AssertionError)
+        assertEquals(TaskStatus.QUEUED, failed.status)
+        assertEquals("", failed.error)
+        assertTrue(failed.schedule {})
+    }
 }
 
 class CloudCopyTest {

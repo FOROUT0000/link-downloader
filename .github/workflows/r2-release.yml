@@ -27,6 +27,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: 防覆盖离线测试
+        run: python -X utf8 tools/release_check.py R2防覆盖
       - name: 安装 R2 S3 客户端
         run: python -m pip install boto3==1.44.23
       - name: 校验并同步正式安装包

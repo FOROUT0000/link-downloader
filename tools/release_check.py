@@ -43,6 +43,15 @@ REQUIRED = {
         'OriginalAudioTest.test_save', 'OriginalAudioTest.test_reject_unowned_video',
         'OriginalAudioTest.test_prefer_voice_and_show_transfer', 'OriginalAudioTest.test_unavailable',
     ],
+    'sync_release_to_r2': [
+        'SyncReleaseToR2PublishTests.test_publishes_assets_missing_from_bucket',
+        'SyncReleaseToR2PublishTests.test_skips_asset_with_matching_digest_and_size',
+        'SyncReleaseToR2PublishTests.test_rejects_existing_asset_with_missing_digest_before_upload',
+        'SyncReleaseToR2PublishTests.test_rejects_existing_asset_with_different_digest_before_upload',
+        'SyncReleaseToR2PublishTests.test_rejects_existing_asset_with_different_size_before_upload',
+        'SyncReleaseToR2PublishTests.test_later_conflict_prevents_all_uploads',
+        'SyncReleaseToR2PublishTests.test_verifies_uploaded_object_after_publishing',
+    ],
 }
 
 
@@ -63,7 +72,7 @@ def checks(race=False, net=False, bare=False, no_ffmpeg=False):
         # -v：日志里写着每个测试的名字，卡住了看得出是哪一个，跳过的写着为什么。
         # PYTHONUTF8=0：和装好的软件一样用系统的编码，读写文字忘了写编码才会露馅（英文的 Windows 写不进中文，GitHub 上的就是）
         options = {'PYTHONUTF8': '0', **(env or have)}
-        if name == 'consistency' or (name == 'core_offline' and options.get('VD_FULL') and not no_ffmpeg):
+        if name in ('consistency', 'sync_release_to_r2') or (name == 'core_offline' and options.get('VD_FULL') and not no_ffmpeg):
             options['VD_REQUIRED'] = ' '.join(REQUIRED[name])
         return [sys.executable, f'tools/test_{name}.py', '-v'], '.', options
 
@@ -83,6 +92,7 @@ def checks(race=False, net=False, bare=False, no_ffmpeg=False):
         '核心离线测试': test('core_offline'),
         '核心离线测试（像 GitHub 那样少装东西）': test('core_offline', VD_BARE='1'),
         '软件更新测试': test('app_update'),
+        'R2防覆盖': test('sync_release_to_r2'),
         '审计用例': test('audit_281'),
         '内核接口和自动退回': test('kernel'),
         '主窗口冒烟测试': test('gui_smoke'),

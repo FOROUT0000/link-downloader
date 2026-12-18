@@ -808,13 +808,17 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 
 		runErr = dl.Run(ctx)
 
+		flushedState, downloaded, flushErr := dl.Flushed()
+		if flushErr != nil {
+			log.Printf("刷盘失败: %v", flushErr)
+		}
 		m.mu.Lock()
 		j.dl = nil // 这轮已经交还文件，迟到的检查点不能覆盖最终进度和文件记录。
-		t.State = dl.State()
+		t.State = flushedState
+		t.Downloaded = downloaded
 		if s := dl.Size(); s >= 0 {
 			t.Size = s
 		}
-		t.Downloaded = dl.Downloaded()
 		m.mu.Unlock()
 	}
 	if t.Tracking {
@@ -1299,11 +1303,14 @@ func (m *Manager) tickLoop() {
 func (m *Manager) tick(checkpoint bool) {
 	now := time.Now()
 	type cp struct {
-		t       *Task
-		j       *job
-		dl      *engine.Download
-		partial string
-		output  OutputFile
+		t          *Task
+		j          *job
+		dl         *engine.Download
+		partial    string
+		output     OutputFile
+		state      engine.State
+		downloaded int64
+		err        error
 	}
 	var cps []cp
 	var p Progress
@@ -1329,9 +1336,9 @@ func (m *Manager) tick(checkpoint bool) {
 		}
 		j.speed = j.meter.sample(j.received.Load(), now)
 		j.slow.sample(j.received.Load(), now, j.phase == phaseDownloading)
-		item := ProgressItem{ID: id, Phase: m.phaseLocked(t, j), Speed: j.speed, ETA: -1}
+		item := ProgressItem{ID: id, Phase: m.phaseLocked(t, j), Speed: j.speed, ETA: -1, Downloaded: t.Downloaded}
 		if j.dl != nil {
-			t.Downloaded = j.dl.Downloaded()
+			item.Downloaded = j.dl.Downloaded()
 			if s := j.dl.Size(); s >= 0 {
 				t.Size = s
 			}
@@ -1346,9 +1353,9 @@ func (m *Manager) tick(checkpoint bool) {
 		} else if j.peers > 0 {
 			item.Conns = j.peers
 		}
-		item.Downloaded, item.Size = t.Downloaded, t.Size
+		item.Size = t.Size
 		if j.speed > 0 && t.Size > 0 {
-			item.ETA = (t.Size - t.Downloaded) / j.speed
+			item.ETA = (t.Size - item.Downloaded) / j.speed
 		}
 		p.Items = append(p.Items, item)
 		p.TotalSpeed += j.speed
@@ -1364,20 +1371,25 @@ func (m *Manager) tick(checkpoint bool) {
 
 	if len(cps) > 0 {
 		// 刷盘可能较慢，不在锁里做
-		states := make([]engine.State, len(cps))
 		for i, c := range cps {
-			states[i] = c.dl.Checkpoint()
-			if c.partial != "" {
+			state, downloaded, err := c.dl.Checkpoint()
+			cps[i].state = state
+			cps[i].downloaded = downloaded
+			cps[i].err = err
+			if err != nil {
+				log.Printf("检查点刷盘失败: %v", err)
+			} else if c.partial != "" {
 				cps[i].output, _ = identify(c.partial, "", false)
 			}
 		}
 		m.mu.Lock()
-		for i, c := range cps {
-			if m.jobs[c.t.ID] == c.j && c.j.dl == c.dl {
-				c.t.State = states[i]
+		for _, c := range cps {
+			if m.jobs[c.t.ID] == c.j && c.j.dl == c.dl && c.err == nil {
+				c.t.State = c.state
+				c.t.Downloaded = c.downloaded
 				// 断网重连后同一个临时文件又有写入，进度与修改时间一起保存。
 				// 未识别或换过的文件不能重新认领，恢复时仍须逐项核对。
-				if c.output.ID != "" && c.output.ID == c.t.Outputs[0].ID {
+				if len(c.t.Outputs) == 1 && c.output.ID != "" && c.output.ID == c.t.Outputs[0].ID {
 					c.t.Outputs[0] = c.output
 				}
 			}

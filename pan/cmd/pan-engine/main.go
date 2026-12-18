@@ -200,8 +200,23 @@ type server struct {
 }
 
 func (s *server) handle(req request) {
+	ctx, cancel := context.WithCancel(s.base)
+	if req.ID != 0 {
+		s.mu.Lock()
+		s.inflight[req.ID] = cancel
+		s.mu.Unlock()
+	}
+	release := func() {
+		if req.ID != 0 {
+			s.mu.Lock()
+			delete(s.inflight, req.ID)
+			s.mu.Unlock()
+		}
+		cancel()
+	}
 	if methods[req.Method].inline {
-		s.run(req)
+		defer release()
+		s.run(ctx, req)
 		return
 	}
 	var previous, done chan struct{}
@@ -218,23 +233,12 @@ func (s *server) handle(req request) {
 		if previous != nil {
 			<-previous
 		}
-		s.run(req)
+		defer release()
+		s.run(ctx, req)
 	}()
 }
 
-func (s *server) run(req request) {
-	ctx, cancel := context.WithCancel(s.base)
-	defer cancel()
-	if req.ID != 0 {
-		s.mu.Lock()
-		s.inflight[req.ID] = cancel
-		s.mu.Unlock()
-		defer func() {
-			s.mu.Lock()
-			delete(s.inflight, req.ID)
-			s.mu.Unlock()
-		}()
-	}
+func (s *server) run(ctx context.Context, req request) {
 	var p params
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
@@ -244,6 +248,9 @@ func (s *server) run(req request) {
 	}
 	var res any
 	err := engine.Guard("引擎请求", func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var err error
 		res, err = s.dispatch(ctx, req.Method, p)
 		return err

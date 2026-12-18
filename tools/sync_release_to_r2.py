@@ -76,6 +76,40 @@ def check_storage_budget(existing, assets):
     return total
 
 
+def publish_assets(s3, bucket, assets, paths, existing):
+    pending = []
+    for asset in assets:
+        name = asset["name"]
+        if name not in existing:
+            pending.append(asset)
+            continue
+        current = s3.head_object(Bucket=bucket, Key=name)
+        metadata = current.get("Metadata")
+        stored_digest = metadata.get("sha256") if isinstance(metadata, dict) else None
+        expected_digest = asset["digest"].removeprefix("sha256:")
+        if stored_digest is None:
+            raise ValueError(f"Refusing to overwrite an existing file without a SHA-256 digest: {name}")
+        if stored_digest != expected_digest:
+            raise ValueError(f"Refusing to overwrite an existing file with a different SHA-256 digest: {name}")
+        if current.get("ContentLength") != asset["size"] or existing[name] != asset["size"]:
+            raise ValueError(f"Refusing to overwrite an existing file with a different size: {name}")
+        print(f"Already synchronized: {name}")
+    for asset in pending:
+        name = asset["name"]
+        digest = asset["digest"].removeprefix("sha256:")
+        content_type = next(value for suffix, value in SUFFIXES.items() if name.endswith("-" + suffix))
+        s3.upload_file(str(paths[name]), bucket, name, ExtraArgs={
+            "ContentType": content_type,
+            "ContentDisposition": f'attachment; filename="{name}"',
+            "CacheControl": "public, max-age=604800, immutable",
+            "Metadata": {"sha256": digest},
+        })
+        uploaded = s3.head_object(Bucket=bucket, Key=name)
+        if uploaded["ContentLength"] != asset["size"] or uploaded.get("Metadata", {}).get("sha256") != digest:
+            raise ValueError(f"R2 upload verification failed: {name}")
+        print(f"Published: https://dl.moyerzhang.com/{name}")
+
+
 def main():
     import boto3
     from botocore.config import Config
@@ -108,28 +142,7 @@ def main():
         directory = Path(temporary)
         # Verify the entire release before publishing any of its files.
         paths = {a["name"]: download_verified(a, directory) for a in assets}
-        for asset in assets:
-            name = asset["name"]
-            digest = asset["digest"].removeprefix("sha256:")
-            if name in existing:
-                current = s3.head_object(Bucket=bucket, Key=name)
-                old_digest = current.get("Metadata", {}).get("sha256")
-                if old_digest == digest and current["ContentLength"] == asset["size"]:
-                    print(f"Already synchronized: {name}")
-                    continue
-                if old_digest:
-                    raise ValueError(f"Refusing to replace a versioned file with different content: {name}")
-            content_type = next(value for suffix, value in SUFFIXES.items() if name.endswith("-" + suffix))
-            s3.upload_file(str(paths[name]), bucket, name, ExtraArgs={
-                "ContentType": content_type,
-                "ContentDisposition": f'attachment; filename="{name}"',
-                "CacheControl": "public, max-age=604800, immutable",
-                "Metadata": {"sha256": digest},
-            })
-            uploaded = s3.head_object(Bucket=bucket, Key=name)
-            if uploaded["ContentLength"] != asset["size"] or uploaded.get("Metadata", {}).get("sha256") != digest:
-                raise ValueError(f"R2 upload verification failed: {name}")
-            print(f"Published: https://dl.moyerzhang.com/{name}")
+        publish_assets(s3, bucket, assets, paths, existing)
 
 
 if __name__ == "__main__":

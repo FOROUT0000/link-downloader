@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 从网页里找视频、登录「其它网站」：很多小网站还是没加密的 http://，系统默认不让 App 里的网页组件打开。
-     有账号的网站照旧只许加密连接（登录信息不会明文传出去）。 -->
+<!-- 安全加固：默认强制全站 TLS/HTTPS，不允许明文 HTTP。
+     代价：个别仍停留在 http:// 的小站，其网页嗅探/页面抓取会失效（WebView、OkHttp 等走系统网络策略的组件会被系统拒绝明文）；
+     注意：Python(Chaquopy) 与 Go 引擎使用各自的 socket/TLS 栈，不受本文件约束。
+     如需恢复原行为，把下面 base-config 的 cleartextTrafficPermitted 改回 "true" 即可。 -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true" />
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- 以下账号/主要站点显式强制 TLS（base 已为 false 时属于双保险，可保留） -->
     <domain-config cleartextTrafficPermitted="false">
         <domain includeSubdomains="true">bilibili.com</domain>
         <domain includeSubdomains="true">google.com</domain>

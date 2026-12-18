@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -96,7 +97,10 @@ func TestOpenSourceResume(t *testing.T) {
 		cancel()
 	}()
 	_ = d.Run(ctx)
-	st := d.Checkpoint()
+	st, _, err := d.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
 	d2 := New(Options{Path: path, Conns: 3, MinSplit: 256 << 10}, src, st)
 	if err := d2.Run(context.Background()); err != nil {
 		t.Fatal(err)
@@ -104,6 +108,75 @@ func TestOpenSourceResume(t *testing.T) {
 	got, _ := os.ReadFile(path)
 	if !bytes.Equal(got, data) {
 		t.Fatal("续传后的内容不对")
+	}
+}
+
+func TestCheckpointSyncFailureKeepsLastFlushedState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.bin")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("abcd"), 0); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Truncate(8); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	d := New(Options{Path: path}, nil, State{Size: 8, Started: true, Segments: []Segment{{Start: 0, End: 8, Done: 4}}})
+	d.fileMu.Lock()
+	d.file = f
+	d.fileMu.Unlock()
+	t.Cleanup(func() {
+		d.fileMu.Lock()
+		if d.file != nil {
+			_ = d.file.Close()
+			d.file = nil
+		}
+		d.fileMu.Unlock()
+	})
+
+	want, wantBytes, err := d.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantBytes != 4 || len(want.Segments) != 1 || want.Segments[0].Done != 4 {
+		t.Fatalf("首次断点不对：%+v，%d 字节", want, wantBytes)
+	}
+
+	d.mu.Lock()
+	d.segs[0].done = 6
+	d.mu.Unlock()
+	d.downloaded.Add(2)
+
+	d.fileMu.Lock()
+	if err := d.file.Close(); err != nil {
+		d.fileMu.Unlock()
+		t.Fatal(err)
+	}
+	d.fileMu.Unlock()
+
+	got, gotBytes, err := d.Checkpoint()
+	if err == nil {
+		t.Fatal("关闭句柄后刷盘应该失败")
+	}
+	if !reflect.DeepEqual(got, want) || gotBytes != wantBytes {
+		t.Fatalf("失败后断点被覆盖：%+v，%d 字节", got, gotBytes)
+	}
+	flushed, flushedBytes, flushErr := d.Flushed()
+	if flushErr == nil {
+		t.Fatal("最近一次刷盘错误不应丢失")
+	}
+	if !reflect.DeepEqual(flushed, want) || flushedBytes != wantBytes {
+		t.Fatalf("失败后已刷盘状态被覆盖：%+v，%d 字节", flushed, flushedBytes)
+	}
+	if live := d.State(); len(live.Segments) != 1 || live.Segments[0].Done != 6 {
+		t.Fatalf("当前进度不应被刷盘失败改动：%+v", live)
+	}
+	if d.Downloaded() != 6 {
+		t.Fatalf("当前字节数不对：%d", d.Downloaded())
 	}
 }
 

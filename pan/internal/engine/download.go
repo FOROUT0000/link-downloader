@@ -53,6 +53,11 @@ type Download struct {
 	refreshCount      int
 	refreshDownloaded int64
 
+	checkpointMu sync.Mutex
+	flushed      State
+	flushedBytes int64
+	flushErr     error
+
 	fileMu sync.Mutex
 	file   *os.File
 
@@ -235,13 +240,14 @@ func New(opts Options, getSource SourceFunc, st State) *Download {
 	for _, s := range st.Segments {
 		d.segs = append(d.segs, &segment{start: s.Start, end: s.End, done: s.Done})
 	}
-	d.downloaded.Store(d.countDownloaded())
+	d.flushed, d.flushedBytes = d.stateLocked()
+	d.downloaded.Store(d.flushedBytes)
 	return d
 }
 
 // Run 执行下载，直到完成、出错或 ctx 被取消（暂停）。
 // 无论结果如何，之后都可以用 State() 拿到进度用于续传。
-func (d *Download) Run(ctx context.Context) error {
+func (d *Download) Run(ctx context.Context) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -268,7 +274,15 @@ func (d *Download) Run(ctx context.Context) error {
 	if err := d.prepare(size, ranges); err != nil {
 		return err
 	}
-	defer d.closeFile()
+	defer func() {
+		if err := d.closeFile(); err != nil {
+			if retErr == nil {
+				retErr = err
+			} else {
+				retErr = errors.Join(retErr, err)
+			}
+		}
+	}()
 	d.mu.Lock()
 	d.runStart = time.Now()
 	d.runStartDownloaded = d.downloaded.Load()
@@ -288,12 +302,6 @@ func (d *Download) Run(ctx context.Context) error {
 	if !d.isComplete() {
 		return errors.New("下载意外中断（分段未全部完成）")
 	}
-	d.fileMu.Lock()
-	err = d.file.Sync()
-	d.fileMu.Unlock()
-	if err != nil {
-		return WriteError(err)
-	}
 	return nil
 }
 
@@ -301,6 +309,11 @@ func (d *Download) Run(ctx context.Context) error {
 func (d *Download) State() State {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	st, _ := d.stateLocked()
+	return st
+}
+
+func (d *Download) stateLocked() (State, int64) {
 	st := State{Size: d.size, Started: d.started}
 	for _, s := range d.segs {
 		if s.remaining() > 0 {
@@ -308,19 +321,48 @@ func (d *Download) State() State {
 		}
 	}
 	sort.Slice(st.Segments, func(i, j int) bool { return st.Segments[i].Start < st.Segments[j].Start })
+	return st, d.countDownloaded()
+}
+
+func cloneState(st State) State {
+	st.Segments = append([]Segment(nil), st.Segments...)
 	return st
 }
 
-// Checkpoint 先把已写的数据刷到磁盘，再返回进度。
-// 这样保存下来的进度一定不超过磁盘上真实存在的数据，断电后续传也不会出错。
-func (d *Download) Checkpoint() State {
-	st := d.State()
+// Checkpoint 先把已写的数据刷到磁盘，再返回进度和已写入的字节数。
+// 刷盘失败时不更新最近一次成功刷盘的进度并返回错误；文件已关闭时返回最近一次结果。
+func (d *Download) Checkpoint() (State, int64, error) {
+	d.checkpointMu.Lock()
+	defer d.checkpointMu.Unlock()
+	d.mu.Lock()
+	st, n := d.stateLocked()
+	d.mu.Unlock()
+
 	d.fileMu.Lock()
-	if d.file != nil {
-		_ = d.file.Sync()
+	f := d.file
+	var err error
+	if f != nil {
+		err = f.Sync()
 	}
 	d.fileMu.Unlock()
-	return st
+	if err != nil {
+		werr := WriteError(err)
+		d.flushErr = werr
+		return cloneState(d.flushed), d.flushedBytes, werr
+	}
+	if f == nil {
+		return cloneState(d.flushed), d.flushedBytes, d.flushErr
+	}
+	d.flushErr = nil
+	d.flushed = cloneState(st)
+	d.flushedBytes = n
+	return cloneState(st), n, nil
+}
+
+func (d *Download) Flushed() (State, int64, error) {
+	d.checkpointMu.Lock()
+	defer d.checkpointMu.Unlock()
+	return cloneState(d.flushed), d.flushedBytes, d.flushErr
 }
 
 // Downloaded 返回已写入磁盘的字节数。
@@ -370,6 +412,8 @@ func (d *Download) countDownloaded() int64 {
 
 // prepare 打开（或新建）临时文件，并决定是续传还是从头开始。
 func (d *Download) prepare(size int64, ranges bool) error {
+	d.checkpointMu.Lock()
+	defer d.checkpointMu.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -377,6 +421,10 @@ func (d *Download) prepare(size int64, ranges bool) error {
 	if !resumable {
 		d.started = false
 		d.segs = nil
+		d.downloaded.Store(0)
+		d.flushed = State{}
+		d.flushedBytes = 0
+		d.flushErr = nil
 	}
 	d.size = size
 	d.ranges = ranges && size > 0
@@ -448,6 +496,8 @@ func initialSegments(size int64, ranges bool, conns int, minSplit int64, front b
 }
 
 func (d *Download) resetToSingle() {
+	d.checkpointMu.Lock()
+	defer d.checkpointMu.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.ranges = false
@@ -457,16 +507,40 @@ func (d *Download) resetToSingle() {
 	}
 	d.segs = []*segment{{start: 0, end: end}}
 	d.downloaded.Store(0)
+	d.flushed = State{}
+	d.flushedBytes = 0
+	d.flushErr = nil
 }
 
-func (d *Download) closeFile() {
+func (d *Download) closeFile() error {
+	d.checkpointMu.Lock()
+	defer d.checkpointMu.Unlock()
+	d.mu.Lock()
+	st, n := d.stateLocked()
+	d.mu.Unlock()
 	d.fileMu.Lock()
-	defer d.fileMu.Unlock()
-	if d.file != nil {
-		_ = d.file.Sync() // 暂停/出错时也先刷盘，保证保存的进度和磁盘上的数据一致
-		d.file.Close()
-		d.file = nil
+	f := d.file
+	d.file = nil
+	var err error
+	if f != nil {
+		// 暂停/出错时也先刷盘，保证保存的进度和磁盘上的数据一致
+		err = f.Sync()
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
 	}
+	d.fileMu.Unlock()
+	if err != nil {
+		werr := WriteError(err)
+		d.flushErr = werr
+		return werr
+	}
+	if f != nil {
+		d.flushErr = nil
+		d.flushed = cloneState(st)
+		d.flushedBytes = n
+	}
+	return nil
 }
 
 func fileSizeIs(path string, size int64) bool {

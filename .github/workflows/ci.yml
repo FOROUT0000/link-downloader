@@ -47,7 +47,7 @@ jobs:
       - name: 语法检查（电脑版和手机版的 Python 代码）
         run: python -m compileall -q app android/app/src/main/python tools
       - name: 检查
-        run: python -X utf8 tools/release_check.py --bare 两端一致性 核心离线测试 软件更新测试 审计用例 内核接口
+        run: python -X utf8 tools/release_check.py --bare 两端一致性 核心离线测试 软件更新测试 R2防覆盖 审计用例 内核接口
 
   go:
     name: 网盘引擎（Go，${{ matrix.os }}）

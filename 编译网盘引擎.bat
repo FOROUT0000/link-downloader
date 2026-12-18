@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 rem 编译网盘解析下载引擎（Go 编写，源码在 pan 文件夹）：生成 pan\bin\pan-engine.exe
-rem 需要 Go 1.26 以上：https://go.dev/dl/
+rem 需要 Go 1.27 以上：https://go.dev/dl/
 where go >nul 2>nul || (
     echo 没有找到 Go，请先安装 Go：https://go.dev/dl/
     exit /b 1
